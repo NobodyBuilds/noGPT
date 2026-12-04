@@ -23,6 +23,7 @@ build/
 Build/
 Debug/
 Release/
+checkpoint/
 x64/
 x86/
 bin/
@@ -77,3 +78,6 @@ ipch/
 *~
 Thumbs.db
 .DS_Store
+
+*.txt
+

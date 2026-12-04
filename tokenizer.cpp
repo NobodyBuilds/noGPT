@@ -1,213 +1,230 @@
-#include <iostream>
-#include <vector>
+#include "tokenizer.h"
+
+#include <algorithm>
+#include <cstdio>
 #include <fstream>
-#include <string>
 #include <map>
-#include <utility>
-#include <random>
+#include <sstream>
+#include <stdexcept>
 
-using namespace std;
-
-bool loadtokenizer(std::map<std::pair<int, int>, int> &mergeRules, std::vector<std::pair<int, int>> &mergeidx)
+namespace
 {
-    std::ifstream file("tokenizer.txt");
+constexpr int kByteVocabulary = 256;
 
-    if (!file.is_open())
-    {
-        std::cout << "Failed to load tokenizer\n";
-        return false;
-    }
-    int a, b, id;
-    char plus, equal;
-    mergeidx.clear();
+bool valid_token_ids(const std::vector<int> &tokens, int vocabulary_size)
+{
+    return std::all_of(tokens.begin(), tokens.end(), [vocabulary_size](int id) {
+        return id >= 0 && id < vocabulary_size;
+    });
+}
+}
+
+int bpe(std::vector<int> &tokens, MergeRuleMap &mergeRules,
+        std::vector<MergePair> &mergeidx, int vocab_limit,
+        bool fill_vocabulary_limit)
+{
+    if (vocab_limit != 0 && vocab_limit < kByteVocabulary)
+        throw std::invalid_argument("Tokenizer vocabulary limit must be at least 256");
+    if (!valid_token_ids(tokens, kByteVocabulary))
+        throw std::out_of_range("BPE input must contain byte token IDs in [0, 255]");
+
     mergeRules.clear();
-    while (file >> a >> plus >> b >> equal >> id)
+    mergeidx.clear();
+    while (tokens.size() >= 2 &&
+           (vocab_limit == 0 || kByteVocabulary + static_cast<int>(mergeidx.size()) < vocab_limit))
     {
+        std::map<MergePair, int> counts;
+        for (std::size_t i = 0; i + 1 < tokens.size(); ++i)
+            ++counts[{tokens[i], tokens[i + 1]}];
 
-        mergeidx.push_back({a, b});
-        mergeRules[{a, b}] = id;
+        MergePair bestPair{0, 0};
+        int bestCount = 0;
+        for (const auto &entry : counts)
+        {
+            if (entry.second > bestCount)
+            {
+                bestPair = entry.first;
+                bestCount = entry.second;
+            }
+        }
+        if (bestCount == 0 || (bestCount == 1 && !fill_vocabulary_limit))
+            break;
+
+        const int newId = kByteVocabulary + static_cast<int>(mergeidx.size());
+        mergeidx.push_back(bestPair);
+        mergeRules.emplace(bestPair, newId);
+
+        std::vector<int> merged;
+        merged.reserve(tokens.size());
+        for (std::size_t i = 0; i < tokens.size(); ++i)
+        {
+            if (i + 1 < tokens.size() && tokens[i] == bestPair.first &&
+                tokens[i + 1] == bestPair.second)
+            {
+                merged.push_back(newId);
+                ++i;
+            }
+            else
+            {
+                merged.push_back(tokens[i]);
+            }
+        }
+        tokens.swap(merged);
+    }
+    return kByteVocabulary + static_cast<int>(mergeidx.size());
+}
+
+int encode(std::vector<int> &tokens, const MergeRuleMap &mergeRules,
+           const std::vector<MergePair> &mergeidx)
+{
+    for (std::size_t rank = 0; rank < mergeidx.size(); ++rank)
+    {
+        const auto rule = mergeRules.find(mergeidx[rank]);
+        const int expectedId = kByteVocabulary + static_cast<int>(rank);
+        if (rule == mergeRules.end() || rule->second != expectedId ||
+            mergeidx[rank].first < 0 || mergeidx[rank].second < 0 ||
+            mergeidx[rank].first >= expectedId || mergeidx[rank].second >= expectedId)
+            throw std::invalid_argument("Tokenizer merge rules are inconsistent");
+
+        std::vector<int> merged;
+        merged.reserve(tokens.size());
+        for (std::size_t i = 0; i < tokens.size(); ++i)
+        {
+            if (i + 1 < tokens.size() && tokens[i] == mergeidx[rank].first &&
+                tokens[i + 1] == mergeidx[rank].second)
+            {
+                merged.push_back(expectedId);
+                ++i;
+            }
+            else
+            {
+                merged.push_back(tokens[i]);
+            }
+        }
+        tokens.swap(merged);
+    }
+
+    const int vocabularySize = kByteVocabulary + static_cast<int>(mergeidx.size());
+    if (!valid_token_ids(tokens, vocabularySize))
+        throw std::out_of_range("Encoded text contains a token outside the vocabulary");
+    return vocabularySize;
+}
+
+bool decode(std::vector<int> &tokens, const MergeRuleMap &mergeRules,
+            const std::vector<MergePair> &mergeidx)
+{
+    const int vocabularySize = kByteVocabulary + static_cast<int>(mergeidx.size());
+    if (!valid_token_ids(tokens, vocabularySize))
+        return false;
+
+    for (std::size_t rank = mergeidx.size(); rank-- > 0;)
+    {
+        const int mergedId = kByteVocabulary + static_cast<int>(rank);
+        const auto rule = mergeRules.find(mergeidx[rank]);
+        if (rule == mergeRules.end() || rule->second != mergedId)
+            return false;
+
+        std::vector<int> expanded;
+        expanded.reserve(tokens.size());
+        for (int id : tokens)
+        {
+            if (id == mergedId)
+            {
+                expanded.push_back(mergeidx[rank].first);
+                expanded.push_back(mergeidx[rank].second);
+            }
+            else
+            {
+                expanded.push_back(id);
+            }
+        }
+        tokens.swap(expanded);
+    }
+    return valid_token_ids(tokens, kByteVocabulary);
+}
+
+bool loadtokenizer(MergeRuleMap &mergeRules, std::vector<MergePair> &mergeidx,
+                   const std::string &path)
+{
+    mergeRules.clear();
+    mergeidx.clear();
+    std::ifstream file(path);
+    if (!file)
+        return false;
+
+    std::string line;
+    int expectedId = kByteVocabulary;
+    while (std::getline(file, line))
+    {
+        if (line.empty())
+            continue;
+        std::istringstream row(line);
+        int left = -1, right = -1, id = -1;
+        char plus = 0, equal = 0;
+        std::string trailing;
+        if (!(row >> left >> plus >> right >> equal >> id) || plus != '+' || equal != '=' ||
+            (row >> trailing) || id != expectedId || left < 0 || right < 0 ||
+            left >= id || right >= id || mergeRules.count({left, right}) != 0)
+        {
+            mergeRules.clear();
+            mergeidx.clear();
+            return false;
+        }
+        const MergePair pair{left, right};
+        mergeRules.emplace(pair, id);
+        mergeidx.push_back(pair);
+        ++expectedId;
+    }
+    if (!file.eof())
+    {
+        mergeRules.clear();
+        mergeidx.clear();
+        return false;
     }
     return true;
 }
 
-
-int bpe(vector<int> &tokens,
-std::map<std::pair<int, int>, int>& mergeRules,
-std::vector<std::pair<int, int>>& mergeidx,int vocab_limit)
+bool save_tokenizer(const MergeRuleMap &mergeRules,
+                    const std::vector<MergePair> &mergeidx,
+                    const std::string &path)
 {
-    mergeRules.clear();
-    mergeidx.clear();
-
-    std::map<std::pair<int, int>, int> counts;
-
-    int r = 0;
-    
-    while (true)
-    {   
-        int limit =256+r;
-        if(limit> vocab_limit && vocab_limit!=0)break;
-        if (tokens.size() < 2)
-            break;
-
-        int m_id = 256 + r;
-
-        counts.clear();
-        for (size_t i = 0; i + 1 < tokens.size(); i++)
+    const std::string temporaryPath = path + ".tmp";
+    {
+        std::ofstream file(temporaryPath, std::ios::trunc);
+        if (!file)
+            return false;
+        for (std::size_t rank = 0; rank < mergeidx.size(); ++rank)
         {
-            int a = tokens[i];
-            int b = tokens[i + 1];
-
-            counts[std::make_pair(a, b)]++;
+            const auto rule = mergeRules.find(mergeidx[rank]);
+            const int expectedId = kByteVocabulary + static_cast<int>(rank);
+            if (rule == mergeRules.end() || rule->second != expectedId ||
+                mergeidx[rank].first < 0 || mergeidx[rank].second < 0 ||
+                mergeidx[rank].first >= expectedId || mergeidx[rank].second >= expectedId)
+                return false;
+            file << mergeidx[rank].first << " + " << mergeidx[rank].second
+                 << " = " << expectedId << '\n';
         }
-
-        int maxcount = 0;
-        std::pair<int, int> bestPair = {0, 0};
-
-        for (const auto &entry : counts)
-        {
-            if (entry.second > maxcount)
-            {
-                maxcount = entry.second;
-                bestPair = entry.first;
-            }
-        }
-        if (maxcount < 2)
-        {
-
-            break;
-        }
-        mergeRules[bestPair] = m_id;
-        mergeidx.push_back(bestPair);
-        // merging
-        std::vector<int> merged;
-
-        for (size_t i = 0; i < tokens.size(); i++)
-        {
-            int a = tokens[i];
-
-            bool doesnt_exists = i + 1 >= tokens.size();
-            int b = (!doesnt_exists) ? tokens[i + 1] : 0;
-
-            if (a == bestPair.first && b == bestPair.second && !doesnt_exists)
-            {
-                merged.push_back(m_id);
-                i++;
-            }
-            else
-            {
-                merged.push_back(a);
-            }
-        }
-
-        tokens = merged;
-        r++;
-        
+        file.close();
+        if (!file)
+            return false;
     }
-    std::cout<<"vocab size"<< 256+r<<'\n';
-    return 256+mergeidx.size();
+    std::remove(path.c_str());
+    if (std::rename(temporaryPath.c_str(), path.c_str()) != 0)
+    {
+        std::remove(temporaryPath.c_str());
+        return false;
+    }
+    return true;
 }
 
-int encode(std::vector<int> &tokens,std::map<std::pair<int, int>, int>& mergeRules,std::vector<std::pair<int, int>>& mergeidx)
+bool get_tokens(std::vector<int> &tokens, const std::string &path)
 {
-   
-    for (int m = 0; m < mergeidx.size(); m++)
-    {   
-        std::pair<int, int> m_pair = {mergeidx[m].first, mergeidx[m].second};
-
-        std::vector<int> merged;
-        for (size_t i = 0; i < tokens.size(); i++)
-        {
-
-            int a = tokens[i];
-
-            bool out_of_bound = i + 1 >= tokens.size();
-            int b = out_of_bound ? 0 : tokens[i + 1];
-            std::pair<int, int> t_pair = {a, b};
-            if (t_pair == m_pair && !out_of_bound)
-            {
-                int id = mergeRules.at({a, b});
-                merged.push_back(id);
-                i++;
-               
-            }
-            else
-            {
-                merged.push_back(a);
-            }
-        }
-        tokens = merged;
-    }
-    return 256+mergeidx.size();
-
+    tokens.clear();
+    std::ifstream file(path, std::ios::binary);
+    if (!file)
+        return false;
+    char byte = 0;
+    while (file.get(byte))
+        tokens.push_back(static_cast<unsigned char>(byte));
+    return file.eof();
 }
-
-void decode(std::vector<int> &tokens,std::map<std::pair<int, int>, int>& mergeRules,std::vector<std::pair<int, int>>& mergeidx)
-{
-    for (int m = static_cast<int>(mergeidx.size()) - 1; m >= 0; m--)
-    {
-        std::pair<int, int> m_pair = {mergeidx[m].first, mergeidx[m].second};
-
-        int id = mergeRules[m_pair];
-
-        std::vector<int> dmerge;
-
-        for (int i = 0; i < tokens.size(); i++)
-        {
-            int a = tokens[i];
-
-            if (a == id)
-            {
-                dmerge.push_back(mergeidx[m].first);
-                dmerge.push_back(mergeidx[m].second);
-            }
-            else
-            {
-                dmerge.push_back(a);
-            }
-        }
-        tokens = dmerge;
-    }
-}
-
-
-void save_tokenizer(std::map<std::pair<int, int>, int>& mergeRules,
-std::vector<std::pair<int, int>>& mergeidx){
-    std::ofstream savefile("tokenizer.txt");
-  
-    for (const auto &pair : mergeidx)
-    {
-        savefile << pair.first << " + "
-                 << pair.second << " = "
-                 << mergeRules.at(pair) << '\n';
-    }
-
-    savefile.close();
-}
-
-void get_tokens(std::vector<int>& tokens){
-tokens.clear();
- ifstream file("data.txt", std::ios::binary);
-
-    if (!file.is_open())
-    {
-        printf("failed to open files \n");
-        return ;
-    }
-    string text;
-    string line;
-
-    while (std::getline(file, line))
-    {
-        text += line;
-        text += '\n';
-    }
-
-   
-    for (size_t i = 0; i < text.size(); i++)
-    {
-        int id = static_cast<unsigned char>(text[i]);
-        tokens.push_back(id);
-    }
-}
-
-
